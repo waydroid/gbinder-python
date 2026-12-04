@@ -1,4 +1,4 @@
-import sys, subprocess
+import subprocess, os
 from setuptools import setup, Extension
 from Cython.Build import cythonize
 
@@ -6,7 +6,7 @@ from Cython.Build import cythonize
 def pkgconfig(package, kw):
     flag_map = {'-I': 'include_dirs', '-L': 'library_dirs', '-l': 'libraries'}
     output = subprocess.getoutput(
-        'pkg-config --cflags --libs {}'.format(package))
+        '{} --cflags --libs {}'.format(os.environ.get('PKG_CONFIG') or 'pkg-config', package))
     for token in output.strip().split():
         kw.setdefault(flag_map.get(token[:2]), []).append(token[2:])
     return kw
