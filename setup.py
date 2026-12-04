@@ -1,4 +1,4 @@
-import sys, subprocess, os
+import subprocess, os
 from setuptools import setup, Extension
 from Cython.Build import cythonize
 
