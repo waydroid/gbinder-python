@@ -561,7 +561,7 @@ cdef cgbinder.GBinderLocalReply* local_transact_callback(cgbinder.GBinderLocalOb
 
 cdef class ServiceManager:
     cdef cgbinder.GBinderServiceManager* _sm
-    cdef public object func, list_func, get_service_func
+    cdef public object func, list_func, get_service_func, add_service_func, registration_func
 
     def __cinit__(self, dev, sm_protocol=None, rpc_protocol=None):
         if sm_protocol and rpc_protocol:
