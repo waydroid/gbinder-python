@@ -312,12 +312,13 @@ cdef class LocalRequest:
             free(strv)
 
     def append_local_object(self, LocalObject obj):
+        # None writes a null object, as for a nullable binder in AIDL
         if self._req is not NULL:
-            cgbinder.gbinder_local_request_append_local_object(self._req, obj._object)
+            cgbinder.gbinder_local_request_append_local_object(self._req, obj._object if obj is not None else NULL)
 
     def append_remote_object(self, RemoteObject obj):
         if self._req is not NULL:
-            cgbinder.gbinder_local_request_append_remote_object(self._req, obj._object)
+            cgbinder.gbinder_local_request_append_remote_object(self._req, obj._object if obj is not None else NULL)
 
 cdef class Ipc:
     cdef cgbinder.GBinderIpc* _ipc
@@ -395,12 +396,13 @@ cdef class LocalReply:
             free(strv)
 
     def append_local_object(self, LocalObject obj):
+        # None writes a null object, as for a nullable binder in AIDL
         if self._reply is not NULL:
-            cgbinder.gbinder_local_reply_append_local_object(self._reply, obj._object)
+            cgbinder.gbinder_local_reply_append_local_object(self._reply, obj._object if obj is not None else NULL)
 
     def append_remote_object(self, RemoteObject obj):
         if self._reply is not NULL:
-            cgbinder.gbinder_local_reply_append_remote_object(self._reply, obj._object)
+            cgbinder.gbinder_local_reply_append_remote_object(self._reply, obj._object if obj is not None else NULL)
 
 cdef class RemoteRequest:
     cdef cgbinder.GBinderRemoteRequest* _req
@@ -852,10 +854,11 @@ cdef class Writer:
         cgbinder.gbinder_writer_append_hidl_string_vec(&self._writer, strv, count)
 
     def append_local_object(self, LocalObject obj):
-        cgbinder.gbinder_writer_append_local_object(&self._writer, obj._object)
+        # None writes a null object, as for a nullable binder in AIDL
+        cgbinder.gbinder_writer_append_local_object(&self._writer, obj._object if obj is not None else NULL)
 
     def append_remote_object(self, RemoteObject obj):
-        cgbinder.gbinder_writer_append_remote_object(&self._writer, obj._object)
+        cgbinder.gbinder_writer_append_remote_object(&self._writer, obj._object if obj is not None else NULL)
 
     def append_byte_array(self, byte_array, signed int len):
         # Keep a reference to the byte array
@@ -951,7 +954,10 @@ cdef class Reader:
         return status, remote
 
     def read_object(self):
+        # None for a null object, as RemoteReply.read_object and RemoteRequest.read_object
         cdef cgbinder.GBinderRemoteObject* obj = cgbinder.gbinder_reader_read_object(&self._reader)
+        if obj is NULL:
+            return None
         remote = RemoteObject()
         remote.set_c_object(obj)
         return remote
