@@ -1,5 +1,6 @@
 cimport cgbinder
 from libc.stdlib cimport malloc, free
+from cpython.ref cimport Py_INCREF, Py_DECREF
 import operator
 
 def ensure_binary(s):
@@ -26,6 +27,20 @@ def _bits64(value):
     if 0 <= value <= 0xffffffffffffffff:
         return value
     raise OverflowError("%d does not fit in 64 bits" % value)
+
+# A handler registered with libgbinder gets the Python object that registered it as its
+# user_data. Each registered handler holds a reference to that object, so that the object
+# outlives the handler even when the caller keeps no reference to it; removing the handler
+# releases it.
+cdef _hold_handler(object owner, set ids, unsigned long id):
+    if id != 0 and id not in ids:
+        ids.add(id)
+        Py_INCREF(owner)
+
+cdef _release_handler(object owner, set ids, unsigned long id):
+    if id in ids:
+        ids.discard(id)
+        Py_DECREF(owner)
 
 # Stability levels for local objects (since libgbinder 1.1.40)
 STABILITY_UNDECLARED = 0x00
@@ -55,6 +70,10 @@ cdef class Bridge:
 cdef class RemoteObject:
     cdef cgbinder.GBinderRemoteObject* _object
     cdef public object notify_func
+    cdef set _handler_ids
+
+    def __cinit__(self):
+        self._handler_ids = set()
 
     cdef set_c_object(self, cgbinder.GBinderRemoteObject* remote):
         self._object = remote
@@ -79,9 +98,12 @@ cdef class RemoteObject:
             return True
 
     def add_death_handler(self, notify_func):
+        cdef unsigned long id
         if self._object is not NULL:
             self.notify_func = notify_func
-            return cgbinder.gbinder_remote_object_add_death_handler(self._object, remote_object_local_notify_func, <void*>self)
+            id = cgbinder.gbinder_remote_object_add_death_handler(self._object, remote_object_local_notify_func, <void*>self)
+            _hold_handler(self, self._handler_ids, id)
+            return id
 
     def notify_func_callback(self):
         self.notify_func()
@@ -89,6 +111,7 @@ cdef class RemoteObject:
     def remove_handler(self, id):
         if self._object is not NULL:
             cgbinder.gbinder_remote_object_remove_handler(self._object, id)
+        _release_handler(self, self._handler_ids, id)
 
 cdef void remote_object_local_notify_func(cgbinder.GBinderRemoteObject* obj, void* user_data) noexcept with gil:
     (<object>user_data).notify_func_callback()
@@ -562,8 +585,10 @@ cdef cgbinder.GBinderLocalReply* local_transact_callback(cgbinder.GBinderLocalOb
 cdef class ServiceManager:
     cdef cgbinder.GBinderServiceManager* _sm
     cdef public object func, list_func, get_service_func, add_service_func, registration_func
+    cdef set _handler_ids
 
     def __cinit__(self, dev, sm_protocol=None, rpc_protocol=None):
+        self._handler_ids = set()
         if sm_protocol and rpc_protocol:
             self._sm = cgbinder.gbinder_servicemanager_new2(ensure_binary(dev), ensure_binary(sm_protocol), ensure_binary(rpc_protocol))
         else:
@@ -676,6 +701,7 @@ cdef class ServiceManager:
             return None
         self.func = func
         cdef unsigned long status = cgbinder.gbinder_servicemanager_add_presence_handler(self._sm, service_manager_func, <void*>self)
+        _hold_handler(self, self._handler_ids, status)
         return status
 
     def func_callback(self):
@@ -686,6 +712,7 @@ cdef class ServiceManager:
             return None
         self.registration_func = registration_func
         cdef unsigned long status = cgbinder.gbinder_servicemanager_add_registration_handler(self._sm, ensure_binary(name), service_manager_registration_func, <void*>self)
+        _hold_handler(self, self._handler_ids, status)
         return status
 
     def registration_func_callback(self, name):
@@ -694,6 +721,7 @@ cdef class ServiceManager:
     def remove_handler(self, id):
         if self._sm is not NULL:
             cgbinder.gbinder_servicemanager_remove_handler(self._sm, id)
+        _release_handler(self, self._handler_ids, id)
 
     def remove_handlers(self, ids_list):
         cdef unsigned int count = len(ids_list)
@@ -703,8 +731,9 @@ cdef class ServiceManager:
 
         if self._sm is not NULL:
             cgbinder.gbinder_servicemanager_remove_handlers(self._sm, ids, count)
-        else:
-            free(ids)
+        free(ids)
+        for id in ids_list:
+            _release_handler(self, self._handler_ids, id)
 
 cdef void service_manager_get_service_func(cgbinder.GBinderServiceManager* sm, cgbinder.GBinderRemoteObject* c_object, int status, void* user_data) noexcept with gil:
     remote = RemoteObject()
