@@ -1,5 +1,6 @@
 cimport cgbinder
 from libc.stdlib cimport malloc, free
+import operator
 
 def ensure_binary(s):
     if isinstance(s, bytes):
@@ -7,6 +8,24 @@ def ensure_binary(s):
     if isinstance(s, str):
         return s.encode()
     raise TypeError("not expecting type '%s'" % type(s))
+
+# Binder writes 32 and 64-bit integers as their bits: accept a signed value as well as an
+# unsigned one (Java's and AIDL's int and long are signed), and pass the unsigned bits on.
+def _bits32(value):
+    value = operator.index(value)
+    if -0x80000000 <= value < 0:
+        return value + 0x100000000
+    if 0 <= value <= 0xffffffff:
+        return value
+    raise OverflowError("%d does not fit in 32 bits" % value)
+
+def _bits64(value):
+    value = operator.index(value)
+    if -0x8000000000000000 <= value < 0:
+        return value + 0x10000000000000000
+    if 0 <= value <= 0xffffffffffffffff:
+        return value
+    raise OverflowError("%d does not fit in 64 bits" % value)
 
 # Stability levels for local objects (since libgbinder 1.1.40)
 STABILITY_UNDECLARED = 0x00
@@ -252,13 +271,13 @@ cdef class LocalRequest:
         if self._req is not NULL:
             cgbinder.gbinder_local_request_append_bool(self._req, value)
 
-    def append_int32(self, unsigned int value):
+    def append_int32(self, value):
         if self._req is not NULL:
-            cgbinder.gbinder_local_request_append_int32(self._req, value)
+            cgbinder.gbinder_local_request_append_int32(self._req, _bits32(value))
 
-    def append_int64(self, unsigned long value):
+    def append_int64(self, value):
         if self._req is not NULL:
-            cgbinder.gbinder_local_request_append_int64(self._req, value)
+            cgbinder.gbinder_local_request_append_int64(self._req, _bits64(value))
     
     def append_float(self, float value):
         if self._req is not NULL:
@@ -335,13 +354,13 @@ cdef class LocalReply:
         if self._reply is not NULL:
             cgbinder.gbinder_local_reply_append_bool(self._reply, value)
 
-    def append_int32(self, unsigned int value):
+    def append_int32(self, value):
         if self._reply is not NULL:
-            cgbinder.gbinder_local_reply_append_int32(self._reply, value)
+            cgbinder.gbinder_local_reply_append_int32(self._reply, _bits32(value))
 
-    def append_int64(self, unsigned long value):
+    def append_int64(self, value):
         if self._reply is not NULL:
-            cgbinder.gbinder_local_reply_append_int64(self._reply, value)
+            cgbinder.gbinder_local_reply_append_int64(self._reply, _bits64(value))
     
     def append_float(self, float value):
         if self._reply is not NULL:
@@ -734,11 +753,11 @@ cdef class Writer:
     def __init__(self):
         self._referenced_objects = []
 
-    def append_int32(self, unsigned int value):
-        cgbinder.gbinder_writer_append_int32(&self._writer, value)
+    def append_int32(self, value):
+        cgbinder.gbinder_writer_append_int32(&self._writer, _bits32(value))
 
-    def append_int64(self, unsigned long value):
-        cgbinder.gbinder_writer_append_int64(&self._writer, value)
+    def append_int64(self, value):
+        cgbinder.gbinder_writer_append_int64(&self._writer, _bits64(value))
     
     def append_float(self, float value):
         cgbinder.gbinder_writer_append_float(&self._writer, value)
