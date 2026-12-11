@@ -1,5 +1,7 @@
 cimport cgbinder
 from libc.stdlib cimport malloc, free
+from cpython.ref cimport Py_INCREF, Py_DECREF
+import operator
 
 def ensure_binary(s):
     if isinstance(s, bytes):
@@ -7,6 +9,38 @@ def ensure_binary(s):
     if isinstance(s, str):
         return s.encode()
     raise TypeError("not expecting type '%s'" % type(s))
+
+# Binder writes 32 and 64-bit integers as their bits: accept a signed value as well as an
+# unsigned one (Java's and AIDL's int and long are signed), and pass the unsigned bits on.
+def _bits32(value):
+    value = operator.index(value)
+    if -0x80000000 <= value < 0:
+        return value + 0x100000000
+    if 0 <= value <= 0xffffffff:
+        return value
+    raise OverflowError("%d does not fit in 32 bits" % value)
+
+def _bits64(value):
+    value = operator.index(value)
+    if -0x8000000000000000 <= value < 0:
+        return value + 0x10000000000000000
+    if 0 <= value <= 0xffffffffffffffff:
+        return value
+    raise OverflowError("%d does not fit in 64 bits" % value)
+
+# A handler registered with libgbinder gets the Python object that registered it as its
+# user_data. Each registered handler holds a reference to that object, so that the object
+# outlives the handler even when the caller keeps no reference to it; removing the handler
+# releases it.
+cdef _hold_handler(object owner, set ids, unsigned long id):
+    if id != 0 and id not in ids:
+        ids.add(id)
+        Py_INCREF(owner)
+
+cdef _release_handler(object owner, set ids, unsigned long id):
+    if id in ids:
+        ids.discard(id)
+        Py_DECREF(owner)
 
 # Stability levels for local objects (since libgbinder 1.1.40)
 STABILITY_UNDECLARED = 0x00
@@ -36,6 +70,10 @@ cdef class Bridge:
 cdef class RemoteObject:
     cdef cgbinder.GBinderRemoteObject* _object
     cdef public object notify_func
+    cdef set _handler_ids
+
+    def __cinit__(self):
+        self._handler_ids = set()
 
     cdef set_c_object(self, cgbinder.GBinderRemoteObject* remote):
         self._object = remote
@@ -60,9 +98,12 @@ cdef class RemoteObject:
             return True
 
     def add_death_handler(self, notify_func):
+        cdef unsigned long id
         if self._object is not NULL:
             self.notify_func = notify_func
-            return cgbinder.gbinder_remote_object_add_death_handler(self._object, remote_object_local_notify_func, <void*>self)
+            id = cgbinder.gbinder_remote_object_add_death_handler(self._object, remote_object_local_notify_func, <void*>self)
+            _hold_handler(self, self._handler_ids, id)
+            return id
 
     def notify_func_callback(self):
         self.notify_func()
@@ -70,6 +111,7 @@ cdef class RemoteObject:
     def remove_handler(self, id):
         if self._object is not NULL:
             cgbinder.gbinder_remote_object_remove_handler(self._object, id)
+        _release_handler(self, self._handler_ids, id)
 
 cdef void remote_object_local_notify_func(cgbinder.GBinderRemoteObject* obj, void* user_data) noexcept with gil:
     (<object>user_data).notify_func_callback()
@@ -252,13 +294,13 @@ cdef class LocalRequest:
         if self._req is not NULL:
             cgbinder.gbinder_local_request_append_bool(self._req, value)
 
-    def append_int32(self, unsigned int value):
+    def append_int32(self, value):
         if self._req is not NULL:
-            cgbinder.gbinder_local_request_append_int32(self._req, value)
+            cgbinder.gbinder_local_request_append_int32(self._req, _bits32(value))
 
-    def append_int64(self, unsigned long value):
+    def append_int64(self, value):
         if self._req is not NULL:
-            cgbinder.gbinder_local_request_append_int64(self._req, value)
+            cgbinder.gbinder_local_request_append_int64(self._req, _bits64(value))
     
     def append_float(self, float value):
         if self._req is not NULL:
@@ -293,12 +335,13 @@ cdef class LocalRequest:
             free(strv)
 
     def append_local_object(self, LocalObject obj):
+        # None writes a null object, as for a nullable binder in AIDL
         if self._req is not NULL:
-            cgbinder.gbinder_local_request_append_local_object(self._req, obj._object)
+            cgbinder.gbinder_local_request_append_local_object(self._req, obj._object if obj is not None else NULL)
 
     def append_remote_object(self, RemoteObject obj):
         if self._req is not NULL:
-            cgbinder.gbinder_local_request_append_remote_object(self._req, obj._object)
+            cgbinder.gbinder_local_request_append_remote_object(self._req, obj._object if obj is not None else NULL)
 
 cdef class Ipc:
     cdef cgbinder.GBinderIpc* _ipc
@@ -335,13 +378,13 @@ cdef class LocalReply:
         if self._reply is not NULL:
             cgbinder.gbinder_local_reply_append_bool(self._reply, value)
 
-    def append_int32(self, unsigned int value):
+    def append_int32(self, value):
         if self._reply is not NULL:
-            cgbinder.gbinder_local_reply_append_int32(self._reply, value)
+            cgbinder.gbinder_local_reply_append_int32(self._reply, _bits32(value))
 
-    def append_int64(self, unsigned long value):
+    def append_int64(self, value):
         if self._reply is not NULL:
-            cgbinder.gbinder_local_reply_append_int64(self._reply, value)
+            cgbinder.gbinder_local_reply_append_int64(self._reply, _bits64(value))
     
     def append_float(self, float value):
         if self._reply is not NULL:
@@ -376,12 +419,13 @@ cdef class LocalReply:
             free(strv)
 
     def append_local_object(self, LocalObject obj):
+        # None writes a null object, as for a nullable binder in AIDL
         if self._reply is not NULL:
-            cgbinder.gbinder_local_reply_append_local_object(self._reply, obj._object)
+            cgbinder.gbinder_local_reply_append_local_object(self._reply, obj._object if obj is not None else NULL)
 
     def append_remote_object(self, RemoteObject obj):
         if self._reply is not NULL:
-            cgbinder.gbinder_local_reply_append_remote_object(self._reply, obj._object)
+            cgbinder.gbinder_local_reply_append_remote_object(self._reply, obj._object if obj is not None else NULL)
 
 cdef class RemoteRequest:
     cdef cgbinder.GBinderRemoteRequest* _req
@@ -488,6 +532,10 @@ cdef class RemoteRequest:
 cdef class LocalObject:
     cdef cgbinder.GBinderLocalObject* _object
     cdef public object handler
+    # True when this object's transaction callback is local_transact_callback with this object
+    # as its user_data: libgbinder may keep the C object (a service manager holds it while it
+    # is registered), so the callback must be cleared when this object goes away
+    cdef bint _owns_callback
 
     def __cinit__(self, Ipc ipc, ifaces_list = [], handler = None):
         cdef size_t l = len(ifaces_list)
@@ -500,10 +548,15 @@ cdef class LocalObject:
                 ifaces[i] = iface
             ifaces[l] = NULL
             self._object = cgbinder.gbinder_local_object_new(ipc._ipc, ifaces, local_transact_callback, <void*>self)
+            self._owns_callback = True
 
     def __dealloc__(self):
         if self._object is not NULL:
-            cgbinder.gbinder_local_object_unref(self._object)
+            if self._owns_callback:
+                # clears the callback, then unrefs
+                cgbinder.gbinder_local_object_drop(self._object)
+            else:
+                cgbinder.gbinder_local_object_unref(self._object)
 
     def callback(self, req, code, flags):
         return self.handler(req, code, flags)
@@ -516,6 +569,8 @@ cdef class LocalObject:
     def drop(self):
         if self._object is not NULL:
             cgbinder.gbinder_local_object_drop(self._object)
+            # drop() released this object's reference: __dealloc__ must not release it again
+            self._object = NULL
 
     def new_reply(self):
         if self._object is not NULL:
@@ -540,9 +595,11 @@ cdef cgbinder.GBinderLocalReply* local_transact_callback(cgbinder.GBinderLocalOb
 
 cdef class ServiceManager:
     cdef cgbinder.GBinderServiceManager* _sm
-    cdef public object func, list_func, get_service_func
+    cdef public object func, list_func, get_service_func, add_service_func, registration_func
+    cdef set _handler_ids
 
     def __cinit__(self, dev, sm_protocol=None, rpc_protocol=None):
+        self._handler_ids = set()
         if sm_protocol and rpc_protocol:
             self._sm = cgbinder.gbinder_servicemanager_new2(ensure_binary(dev), ensure_binary(sm_protocol), ensure_binary(rpc_protocol))
         else:
@@ -566,9 +623,11 @@ cdef class ServiceManager:
                 ifaces[i] = iface
             ifaces[l] = NULL
             local_object._object = cgbinder.gbinder_servicemanager_new_local_object2(self._sm, ifaces, local_transact_callback, <void*>local_object)
+            local_object._owns_callback = True
         else:
             free(ifaces)
             local_object._object = cgbinder.gbinder_servicemanager_new_local_object(self._sm, ensure_binary(ifaces_list), local_transact_callback, <void*>local_object)
+            local_object._owns_callback = True
 
         return local_object
 
@@ -655,6 +714,7 @@ cdef class ServiceManager:
             return None
         self.func = func
         cdef unsigned long status = cgbinder.gbinder_servicemanager_add_presence_handler(self._sm, service_manager_func, <void*>self)
+        _hold_handler(self, self._handler_ids, status)
         return status
 
     def func_callback(self):
@@ -665,6 +725,7 @@ cdef class ServiceManager:
             return None
         self.registration_func = registration_func
         cdef unsigned long status = cgbinder.gbinder_servicemanager_add_registration_handler(self._sm, ensure_binary(name), service_manager_registration_func, <void*>self)
+        _hold_handler(self, self._handler_ids, status)
         return status
 
     def registration_func_callback(self, name):
@@ -673,6 +734,7 @@ cdef class ServiceManager:
     def remove_handler(self, id):
         if self._sm is not NULL:
             cgbinder.gbinder_servicemanager_remove_handler(self._sm, id)
+        _release_handler(self, self._handler_ids, id)
 
     def remove_handlers(self, ids_list):
         cdef unsigned int count = len(ids_list)
@@ -682,8 +744,9 @@ cdef class ServiceManager:
 
         if self._sm is not NULL:
             cgbinder.gbinder_servicemanager_remove_handlers(self._sm, ids, count)
-        else:
-            free(ids)
+        free(ids)
+        for id in ids_list:
+            _release_handler(self, self._handler_ids, id)
 
 cdef void service_manager_get_service_func(cgbinder.GBinderServiceManager* sm, cgbinder.GBinderRemoteObject* c_object, int status, void* user_data) noexcept with gil:
     remote = RemoteObject()
@@ -734,11 +797,11 @@ cdef class Writer:
     def __init__(self):
         self._referenced_objects = []
 
-    def append_int32(self, unsigned int value):
-        cgbinder.gbinder_writer_append_int32(&self._writer, value)
+    def append_int32(self, value):
+        cgbinder.gbinder_writer_append_int32(&self._writer, _bits32(value))
 
-    def append_int64(self, unsigned long value):
-        cgbinder.gbinder_writer_append_int64(&self._writer, value)
+    def append_int64(self, value):
+        cgbinder.gbinder_writer_append_int64(&self._writer, _bits64(value))
     
     def append_float(self, float value):
         cgbinder.gbinder_writer_append_float(&self._writer, value)
@@ -833,10 +896,11 @@ cdef class Writer:
         cgbinder.gbinder_writer_append_hidl_string_vec(&self._writer, strv, count)
 
     def append_local_object(self, LocalObject obj):
-        cgbinder.gbinder_writer_append_local_object(&self._writer, obj._object)
+        # None writes a null object, as for a nullable binder in AIDL
+        cgbinder.gbinder_writer_append_local_object(&self._writer, obj._object if obj is not None else NULL)
 
     def append_remote_object(self, RemoteObject obj):
-        cgbinder.gbinder_writer_append_remote_object(&self._writer, obj._object)
+        cgbinder.gbinder_writer_append_remote_object(&self._writer, obj._object if obj is not None else NULL)
 
     def append_byte_array(self, byte_array, signed int len):
         # Keep a reference to the byte array
@@ -932,7 +996,10 @@ cdef class Reader:
         return status, remote
 
     def read_object(self):
+        # None for a null object, as RemoteReply.read_object and RemoteRequest.read_object
         cdef cgbinder.GBinderRemoteObject* obj = cgbinder.gbinder_reader_read_object(&self._reader)
+        if obj is NULL:
+            return None
         remote = RemoteObject()
         remote.set_c_object(obj)
         return remote
