@@ -532,6 +532,10 @@ cdef class RemoteRequest:
 cdef class LocalObject:
     cdef cgbinder.GBinderLocalObject* _object
     cdef public object handler
+    # True when this object's transaction callback is local_transact_callback with this object
+    # as its user_data: libgbinder may keep the C object (a service manager holds it while it
+    # is registered), so the callback must be cleared when this object goes away
+    cdef bint _owns_callback
 
     def __cinit__(self, Ipc ipc, ifaces_list = [], handler = None):
         cdef size_t l = len(ifaces_list)
@@ -544,10 +548,15 @@ cdef class LocalObject:
                 ifaces[i] = iface
             ifaces[l] = NULL
             self._object = cgbinder.gbinder_local_object_new(ipc._ipc, ifaces, local_transact_callback, <void*>self)
+            self._owns_callback = True
 
     def __dealloc__(self):
         if self._object is not NULL:
-            cgbinder.gbinder_local_object_unref(self._object)
+            if self._owns_callback:
+                # clears the callback, then unrefs
+                cgbinder.gbinder_local_object_drop(self._object)
+            else:
+                cgbinder.gbinder_local_object_unref(self._object)
 
     def callback(self, req, code, flags):
         return self.handler(req, code, flags)
@@ -560,6 +569,8 @@ cdef class LocalObject:
     def drop(self):
         if self._object is not NULL:
             cgbinder.gbinder_local_object_drop(self._object)
+            # drop() released this object's reference: __dealloc__ must not release it again
+            self._object = NULL
 
     def new_reply(self):
         if self._object is not NULL:
@@ -612,9 +623,11 @@ cdef class ServiceManager:
                 ifaces[i] = iface
             ifaces[l] = NULL
             local_object._object = cgbinder.gbinder_servicemanager_new_local_object2(self._sm, ifaces, local_transact_callback, <void*>local_object)
+            local_object._owns_callback = True
         else:
             free(ifaces)
             local_object._object = cgbinder.gbinder_servicemanager_new_local_object(self._sm, ensure_binary(ifaces_list), local_transact_callback, <void*>local_object)
+            local_object._owns_callback = True
 
         return local_object
 
